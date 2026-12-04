@@ -1,0 +1,3 @@
+= Wolfraite Standard XXXX
+
+(its XX because the syntax hasn't been stabalized yet. I doubt I'll freeze syntax before the end of 2026)
