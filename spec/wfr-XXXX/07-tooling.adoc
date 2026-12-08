@@ -1,0 +1,146 @@
+[[sec-tooling]]
+== Developer tools
+
+Nothing in this chapter is required to conform. The language is fully specified by
+<<sec-lexical>> through <<sec-platform>>; a conforming implementation need not ship
+any tool described here. But the reference implementation ships them, they are part
+of what makes the language usable day to day, and their behavior is worth writing
+down so that reimplementations can match the workflow.
+
+Everything here SHOULD rather than MUST, with one exception carried over from
+<<sec-diagnostics>>: any tool that reports compiler diagnostics MUST identify the
+originating file, line, and column.
+
+[[sec-ore]]
+=== ore
+
+`ore` is the package manager and build driver. It runs the same compiler pipeline
+the toolchain uses internally — lex, parse, resolve, typecheck, lower, codegen,
+link — over a *module graph*: the entry file plus every transitively imported
+module, compiled through one shared emission context.
+
+The verbs:
+
+[cols="1,3"]
+|===
+| Verb | Behavior
+
+| `ore init` | create a package: `ore.toml` and an entry file
+| `ore build` | compile the entry and its graph to an executable
+| `ore run` | build, then execute the result
+| `ore test` | build in test mode and run the test runner
+| `ore smelt` | run a smeltfile (<<sec-smeltfile>>)
+| `ore disasm` | disassemble an object or executable (<<sec-disasm>>)
+| `ore check-codegen` | check an object against backend invariants
+| `ore trace` | build and run with execution tracing
+| `ore update` | self-update from the release channel
+|===
+
+A package manifest (`ore.toml`) names the package and its entry source. The entry
+defaults to `src/main.wfr`. Diagnostics from any module in the graph identify the
+originating file, line, and column.
+
+==== ore test
+
+`ore test` compiles the module graph with a synthetic runner replacing the entry
+module's `main`, then executes it. The runner invokes every `test` declaration
+(<<sec-test-decl>>) in the entry module and all reachable imported modules, exactly
+once, including tests behind repeated or diamond imports.
+
+Test order is deterministic: entry-module declarations first, then non-entry modules
+in graph load order, declarations in source order within each module. Imported tests
+keep their module-qualified symbols. The runner aggregates results; a failure
+compilation, link, or runtime failure is reported as such.
+
+[[sec-smeltfile]]
+=== The smeltfile
+
+A smeltfile is a build/task file in the spirit of Zig's `build.zig`. It is an
+ordinary Wolframite module: it is compiled and run through the same pipeline as any
+other program, there is no separate build-language to learn.
+
+`ore smelt` looks for a file named — in this order — `Smeltfile`, `smeltfile`,
+`smeltfile.wfr`, `smelt.wfr`, `build.wfr`, or `Smeltfile.wfr` in the current
+directory; `--file`/`-f` points at a specific one. It then runs a *command* named on
+the command line:
+
+* *Function commands.* Any top-level function can be a command. `ore smelt build`
+  compiles a small wrapper that calls the function named `build` as the program
+  entry point.
+* *Declarative tasks.* A top-level `let` bound to a struct literal can also be a
+  command. The recognized fields:
+
+[cols="1,3"]
+|===
+| Field | Meaning
+
+| `entry` / `source` / `input` / `file` | source file to build
+| `output` / `out` | output executable path
+| `target` | target triple or platform name
+| `run` | run the built binary after building
+| `test` / `test_mode` | build in test mode
+| `command` / `cmd` / `shell` | run this shell command instead of building
+|===
+
+[source,wfr]
+----
+let build = Task{
+    .entry = "examples/hello.wfr",
+    .output = "wfr-bin/hello.exe",
+    .run = false,
+}
+----
+
+With no command argument, `ore smelt` runs the smeltfile's `main` when it has one,
+otherwise lists the available commands. Function commands and declarative tasks may
+be mixed in one file as long as their names do not collide.
+
+[[sec-disasm]]
+=== ore disasm
+
+`ore disasm <file>` disassembles a Wolframite object file or executable. Unlike a
+generic disassembler, it understands the toolchain's object model: it prints one
+line per instruction with byte offsets, raw bytes, decoded fields, and inline
+relocation annotations, grouped under function symbol headers.
+
+[source,text]
+----
+_main (+173 bytes):
+  0 55  55
+  1 4889e5  48 89 e5
+  4 4883ec68  48 83 ec imm1=68
+  8 488d85f0ffffff  48 8d 85 disp4=-16   ; PC32 str_0 +-4
+  88 e800000000  e8 imm4=0   ; PC32 wfr_std_print +-4
+  a9 c9  c9
+  aa c3  c3
+----
+
+The object format is detected from the file's magic bytes; the caller never states
+it. Exit codes: `0` on success, `1` when the file is missing, unreadable, or has no
+executable section, `2` for usage errors. The decoder covers the instruction subset
+the backend emits and stops at undecodable bytes rather than cascading false
+positives. It does not resolve relocation targets to final addresses (that requires
+linking) and does not annotate basic-block boundaries.
+
+This tool is why <<sec-calling-convention>> specifies the internal ABI at all: a
+readable `ore disasm` output across compiler versions needs stable symbol shapes
+even though the *language* never observes them.
+
+[[sec-check-codegen-trace]]
+=== check-codegen and trace
+
+`ore check-codegen` runs backend invariant checks over an object and reports
+violations; its purpose is catching codegen regressions early, and its checks are
+implementation-defined. `ore trace` builds a program, executes it under the
+toolchain's tracing instrumentation, and reports the exit status with trace output.
+Neither is specified further in this draft.
+
+[[sec-update]]
+=== ore update
+
+`ore update` fetches the latest rolling release of the toolchain from the project's
+release channel, verifies it, and replaces the installed binary. `ore update
+--check` reports availability without installing. Release identification uses the
+build's baked commit identifier. The mechanism exists because the toolchain updates
+as one unit — compiler, backend, runtime archive — and a partial update would break
+the link-time contract between them.

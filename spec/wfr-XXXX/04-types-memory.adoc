@@ -1,0 +1,488 @@
+[[sec-memory]]
+== Types, layout, and memory
+
+Where <<sec-core>> specified what a compiler must *reject*, this chapter specifies
+what it must *do*: the data layout programs can rely on, the value semantics of
+copies and moves, the reference and borrow rules, and the shapes of the escape hatches.
+
+Much of this chapter is observable through `@sizeOf`/`@alignOf` and through unsafe
+pointer arithmetic, which is why the layout rules carry MUST rather than SHOULD:
+an implementation that lays data out differently is not implementing this language.
+
+[[sec-model]]
+=== The memory model
+
+Six statements underpin everything else in this chapter. They are the design, not an
+afterthought.
+
+1. *No garbage collector, no tracing, no finalizers.* All deallocation is
+   deterministic and static.
+2. *RAII drives destruction.* A value's storage ends at scope exit. `defer`
+   expressions run at scope exit, after the block's other drops, in reverse
+   declaration order (<<sec-defer>>).
+3. *Regions provide bulk allocation.* A `region` block allocates from an arena that
+   is reset at block exit (<<sec-regions>>).
+4. *Value semantics.* Passing a value, assigning it, capturing it, or returning it
+   copies or moves it. There is no hidden aliasing and no hidden `this`.
+5. *No vtables, no class layout, no hidden fields.* Structs are plain aggregates;
+   every field a program can see is every field that exists.
+6. *Allocation is visible.* Any allocation not driven by a `region` is either written
+   in the source (an explicit `extern` call) or performed by a documented compiler
+   rule (escaping closure environments).
+
+[[sec-layout]]
+=== Data layout
+
+[[sec-struct-layout]]
+==== Structs
+
+A struct value is its fields, packed in declaration order, each field aligned to its
+natural alignment. The struct's alignment is the maximum of its field alignments; its
+size is the smallest multiple of that alignment that fits all fields. These are the
+ordinary x86-64 layout rules, and they are the rules `@sizeOf`, `@alignOf`, field
+offsets, and `@field` all agree on.
+
+There is no preamble of any kind: no type descriptor, no reference count, no hidden
+padding beyond what alignment requires.
+
+[[sec-enums-layout]]
+==== Enums
+
+An enum value is an inline tag followed by an inline payload union:
+
+----
+offset 0                tag (u8, or u16/u32 for larger variant counts)
+offset align(payload)   payload union, sized to the largest variant
+----
+
+The tag is the variant index in declaration order, starting at zero. Tag width is
+`u8` when the variant count is at most 256, otherwise the smallest of `u8`, `u16`,
+`u32` that can hold the highest index. A zero-payload variant contributes nothing to
+the payload union. `@sizeOf(E)` is the record size, tag plus payload.
+
+[[sec-fn-value-layout]]
+==== Function values
+
+A function value is a two-word record:
+
+----
+offset 0    fn_ptr    the callee address
+offset 8    env_ptr   the capture record address, or 0
+----
+
+`@sizeOf` is 16; alignment is 8. A function value with no captures carries a null
+environment and still obeys the uniform convention (<<sec-calling-convention>>).
+Function values are equal when both words are equal, and are ordered by nothing.
+
+Because a function value is just 16 bytes, it can live anywhere a value can: in a
+struct field, an array, a region, or another closure's environment. Copying such an
+aggregate copies the pair; the copied value and its original share one environment.
+
+[[sec-env-placement]]
+==== Closure environment placement
+
+An environment record must live somewhere addressable, and the compiler decides
+where by an escape check over the closure literal:
+
+* The default is a *stack slot* in the creating frame, for closures that provably do
+  not outlive it: called locally, passed only downward, or stored in data that stays
+  within the frame.
+* A closure value that escapes — returned, assigned into a longer-lived binding,
+  stored through a pointer to non-frame-local storage, or handed to a callee whose
+  parameter storage cannot be shown to be frame-local — is *raised* to the innermost
+  enclosing region's arena, or to the heap when no region is active. The raising
+  allocation happens once, at the literal's site.
+* A closure literal in module scope has a static, module-global environment; it never
+  dangles.
+
+The stack path is the default: escape detection only raises what it must. The
+language-level consequences are limited but real — closure-local mutation never
+aliases the outer binding (<<sec-closures-semantics>>), and an environment's
+lifetime is bounded by its creating scope's (<<sec-defer>>, <<sec-regions>>).
+
+[[sec-slice-layout]]
+==== Slices and Strings
+
+`[]T` is a fat pointer: the element data pointer at offset 0, the length at offset 8.
+`@sizeOf` is 16 on every current target. `String` is `[]u8` exactly, so a string
+literal is a slice descriptor over interned read-only bytes with an explicit length —
+embedded NULs are data, and the length is authoritative.
+
+Byte arrays and byte slices use packed storage: the element size of `u8` is one byte
+and no padding is inserted, so a slice over a byte array has the same representation
+as a string literal.
+
+[[sec-arrays-layout]]
+==== Arrays
+
+`[N]T` is `N` elements of `T`, contiguous, in index order. `@sizeOf` is `N * sizeOf(T)`
+rounded to the array's alignment.
+
+[[sec-copies]]
+=== Copies and value semantics
+
+Initialization, assignment, argument passing, and returns give the destination its
+own storage. For aggregates this means an element-wise copy: the destination owns
+storage independent of the source, and afterwards the two are unrelated. The
+exceptions are explicit and uniform:
+
+* copying a reference copies the address, not the pointee;
+* copying a slice or String copies the descriptor, not the elements — all views
+  continue to address the same storage;
+* copying a function value copies the pair, sharing the environment.
+
+The reference implementation copies aggregates of at most 16 bytes with direct
+loads and stores, and larger aggregates with one `wfr_std_memcpy` call whose length
+is the full size (source and destination non-overlapping); omitted fields and
+required-zeroed storage use `wfr_std_memset`. This split is an implementation
+strategy rather than an observable rule, and an implementation MAY choose any
+strategy that preserves value semantics.
+
+[[sec-references]]
+=== References and borrows
+
+[[sec-reference-types]]
+==== Reference types
+
+`&T` and `&mut T` are distinct types. Both permit reads through `.*`; writes and
+compound assignments through `.*` require `&mut T`. Dereferencing a non-reference is
+a compile-time error.
+
+Plain references are non-null. `null` is rejected in every position expecting a
+reference — initializers, arguments, returns, fields, assignments. Nullable
+references are written `Option[&T]`, not `&T` holding null. Because shared and
+exclusive references are distinct types, an argument's reference mutability must
+match the parameter's exactly; there is no implicit conversion between them.
+
+[source,wfr]
+----
+fn read(p: &i32) -> i32 { return p.* }
+fn replace(p: &mut i32, value: i32) { p.* = value }
+----
+
+==== Address-of
+
+`&` and `&mut` accept any *place*: a local or parameter binding, a field, an index, a
+dereference, or a parenthesized place. Taking the address of a dereference yields the
+pointee's address without a load, which is what permits pointer-to-pointer chains:
+
+[source,wfr]
+----
+fn replaceIndirect(pp: &mut &mut i32, value: i32) { pp.*.* = value }
+
+let field = &box.value
+let same  = &p.*
+let byte  = &text[0]
+----
+
+Taking the address of an rvalue — a literal, a call result, an arithmetic result — is
+an error. Forming `&mut` through a shared reference is an error.
+
+==== Storage escape
+
+Every address of local or parameter storage carries that storage's lexical depth. It
+may move into bindings and aggregates at the same or a deeper depth, but it MUST NOT
+be returned, assigned into shallower or module-global storage, or carried into
+storage of unknown lifetime. This applies to aggregates that would carry the address
+out: wrapping a local address in a struct and returning the struct is the same
+escape, rejected the same way. Global addresses carry no such origin and escape
+freely. A function may pass a local address downward as an argument, and may return
+a reference parameter directly, because the pointee belongs to the caller.
+
+The escape analysis is conservative and origin-propagating: bindings, aggregates,
+branch results, captures, and calls retain the deepest known origin. Raising a
+closure environment does not extend the lifetime of any local address the
+environment carries.
+
+[[sec-borrows]]
+==== Borrows
+
+Every value-position `&` or `&mut` creates a *borrow* of the addressed root binding.
+
+* Any number of shared borrows of one root may coexist.
+* An exclusive borrow excludes every other borrow of that root, shared or exclusive.
+  A shared borrow is rejected while an exclusive borrow is live.
+* Field and index projections conservatively borrow their root: two exclusive borrows
+  of *different fields* of one binding conflict. Known reference chains are
+  canonicalized to the original local root.
+
+A borrow ends when the lexical scope in which it was created exits — not at its last
+use. This is deliberately lexical rather than flow-sensitive: last use, branch
+takenness, and copies of the reference value do not shorten a borrow. Nested blocks,
+loop bodies, match arms, function bodies, and closure bodies are borrow scopes in
+the same way they are name scopes.
+
+[source,wfr]
+----
+fn scopedBorrows() -> i32 {
+    mut value = 1
+    {
+        let exclusive = &mut value
+        exclusive.* = 2
+    }
+    let shared = &value
+    return shared.*
+}
+----
+
+At every call, reference-typed arguments are compared pairwise: reusing the same
+borrowed place as two exclusive arguments, or as one exclusive and one shared
+argument, is an error — even when the arguments are existing reference variables
+rather than fresh address-of expressions. Two shared arguments may name the same
+place. Pipeline arguments count at their effective positions, and enum payload
+constructors follow the same rule.
+
+Borrow conflicts are diagnosed at the later borrow, with a note at the earlier one
+and the root binding's name. The checks have no runtime representation; legal
+programs lower exactly as they would without them.
+
+[[sec-moves]]
+=== Explicit moves
+
+`move operand` has exactly the operand's type and value, and — this is its entire
+runtime content — lowers identically to the operand. Its meaning is in the
+availability rules it triggers.
+
+* *Copy types:* booleans, integers, floats, comptime type values, and shared `&T`
+  references. Moving one still yields its value and leaves the source usable.
+* *Affine types:* structs, enums, fixed-length arrays, slices and Strings, function
+  values, and exclusive `&mut T` references. Moving one makes the source place
+  unavailable; a later read of it is a compile-time error.
+
+A move of a whole binding invalidates the binding and every projection of it. A move
+of a struct field invalidates that field and reads of the enclosing aggregate as a
+whole, while independent sibling fields remain usable. Array-element and dereference
+projections conservatively share their base place. A direct assignment restores a
+moved binding or field. A compound assignment is a read and requires an available
+source.
+
+[source,wfr]
+----
+let transferred = move original
+let field = move aggregate.field
+aggregate.field = move field
+----
+
+Move availability is flow-sensitive. After a branch, match, short-circuit, or loop, a
+place moved on only some reachable paths is possibly moved, and reads are rejected
+conservatively; loop-carried states include fallthrough, `break`, and `continue`
+paths. Closures are checked against the states visible at their creation, and moves
+inside a closure's by-value environment do not consume the enclosing function's
+bindings. Diagnostics identify the invalid use with a note at the move that made it
+unavailable.
+
+Ordinary initialization, assignment, argument passing, returns, and captures keep
+their copy behavior — `move` is the only way to make an affine transfer happen, and
+it is always written in the source.
+
+[[sec-defer]]
+=== defer
+
+`defer expr` registers `expr` to run when the enclosing scope exits, whatever the
+exit is: fallthrough, `return`, `break`, `continue`, or error propagation. Within one
+scope exit, registered expressions run in last-in-first-out order, after the scope's
+other drops. Before a region is reset at block exit, its body's pending defers run
+(<<sec-regions>>).
+
+[[sec-regions]]
+=== Regions
+
+`region name { body }` activates a runtime arena for the dynamic extent of its body.
+It is a void expression. Rules:
+
+* Every runtime allocation during the body's extent — including string operations,
+  `itoa`/`utoa` results, closure environments, function-value records, and explicit
+  `wfr_std_alloc` calls — uses the innermost active arena. This routing reaches
+  callees: a function called from inside a region allocates from that region.
+* Arena allocations are at least 16-byte aligned and are released together.
+* Regions nest in a last-in-first-out stack. Creating an inner region does not
+  allocate its metadata in the parent; resetting it restores the parent.
+* On ordinary block exit, the body's pending defers run before the reset. A
+  `return`, `?` propagation, `break`, or `continue` resets every region it unwinds,
+  innermost first, after the corresponding defers.
+* Region-owned storage is invalid after reset. `wfr_std_free` on region-owned storage
+  is a no-op; only the reset releases it.
+* The region name identifies the source scope. It is not a value binding and cannot
+  be referenced.
+* The custom-allocator form `region name: T { ... }` is reserved grammar and
+  currently rejected.
+
+Region creation failure and an invalid reset are fatal runtime errors: neither
+source-level regions nor arena reset has a fallible result.
+
+[NOTE]
+====
+The allocator annotation is reserved because an allocator interface is plausible
+without being designed. Rejecting it with a diagnostic today is cheaper than
+discovering a conflicting meaning for the same syntax in a year.
+====
+
+[[sec-unsafe]]
+=== unsafe blocks
+
+`unsafe { ... }` is a block expression whose body is evaluated in a context where the
+unsafe-only memory operations are permitted. It is the language's *only* opt-out:
+there are no attributes and no per-function annotations, so unsafe code stays a
+greppable surface.
+
+Inside an unsafe block, and nowhere else, the following are permitted:
+
+* dereferencing a computed or raw pointer with `.*` (<<sec-pointer-arith>>);
+* casting a reference to `usize`/`isize` and back (<<sec-casts>>);
+* bitcasting a reference to a differently-typed reference of the same width;
+* bitcasting `f32`/`f64` to and from an equal-width integer.
+
+Everything else is unchanged inside the block: reference mutability, storage escape,
+borrows, definite initialization, and array/slice bounds checks all still apply, and
+the block is an ordinary scope for names and borrows. The block's value is its
+trailing expression, or unit.
+
+The permission is lexical and does not transfer. A computed or raw pointer carried
+out of an unsafe block stays classified as such — assigning it to a local, aliasing
+it, or passing it through a call does not launder it — so dereferencing it outside
+still errors. Nesting unsafe blocks is legal and redundant.
+
+Unsafe blocks have no runtime representation: they lower exactly as the inner block.
+
+[[sec-pointer-arith]]
+=== Pointer arithmetic and comparisons
+
+For `p: &T` or `p: &mut T` and an integer `i`:
+
+* `p + i` and `p - i` produce the same reference type as `p`. The integer is an
+  *element* offset: lowering scales it by `T`'s storage stride. The pointer MUST be
+  the left operand.
+* Pointer difference, `i + p`, other arithmetic on pointers, and compound assignment
+  through pointer arithmetic are not defined.
+* Two references of the same type may be compared with `==`, `!=`, `<`, `>`, `<=`,
+  `>=`; relational comparisons order addresses as unsigned integers.
+
+Arithmetic and comparison do not access memory and do not check allocation bounds.
+Computed pointers may be passed and returned as ordinary reference values.
+
+Dereferencing a pointer produced by arithmetic — or by the integer-to-pointer and
+pointer-to-pointer conversions — requires an `unsafe` block. Parentheses and local
+aliases preserve that requirement; assignment to a binding marks the binding
+conservatively even if a later assignment would replace the value. Safe code uses
+array or slice indexing, which keeps its bounds checks (<<sec-arrays>>,
+<<sec-slices>>).
+
+[source,wfr]
+----
+fn walkSum(data: &i32, count: i32) -> i32 {
+    mut total = 0
+    mut i = 0
+    while i < count {
+        total += unsafe { (data + i).* }
+        i += 1
+    }
+    return total
+}
+----
+
+[[sec-arrays]]
+=== Arrays: access and bounds
+
+`values[i]` reads an element and is a place for writes. Indices must be integers. A
+compile-time index outside `0..N` is a semantic error. Every other access evaluates
+an unsigned `index < N` guard before computing the element address — so a negative
+runtime index fails too — and traps on violation. There is no unchecked array
+subscript form, in safe code or in unsafe code.
+
+Arrays are values: initialization, assignment, arguments, and returns copy their
+elements (<<sec-copies>>). Literals infer length and element type from their
+contents, or ascribe both from an expected type; an empty literal requires an
+expected type, and a literal's length must match the expected length exactly.
+
+[[sec-slices]]
+=== Slices: views and bounds
+
+`xs[..]` views an entire array; `xs[a..b]` views the half-open range from `a` up to
+but not including `b`. Creating a view directly from an array requires an lvalue with
+storage; an existing slice may be subsliced with the same syntax.
+
+* The `.len` field is a read-only integer. It cannot be assigned and its address
+  cannot be taken.
+* Slice subscripts must be integers and check `0 <= i < len` before any access,
+  trapping on violation, including negative indices. A subscript is a place for
+  element reads and writes; the slice expression itself is not assignable.
+* Range slicing checks `0 <= start <= end <= len` before forming the view and traps
+  otherwise; negative values therefore fail as well.
+* `for value in xs` evaluates the descriptor once and visits exactly `len` elements
+  in storage order.
+* A view of local array storage is subject to the same escape rules as an address of
+  that storage.
+
+String indexing, mutation, slicing, and iteration follow the slice rules and yield
+`u8`. `+` concatenates two byte slices into newly allocated runtime-owned storage,
+and the six comparison operators compare *contents* lexicographically, never
+descriptor addresses (<<sec-runtime-prelude>>).
+
+[[sec-casts]]
+=== Casts
+
+`expr as T` binds at the postfix level and chains left-associatively; the result is
+an rvalue and cannot be assigned through or address-of'd. The conversion matrix:
+
+* *integer ↔ integer*, any width and signedness: widening sign-extends a signed
+  source and zero-extends an unsigned one, narrowing truncates, equal widths
+  reinterpret the signedness.
+* *integer ↔ float*, except equal-width `f32`/`f64` pairs: float→int truncates
+  toward zero; unsigned values above 2^63^ convert through their signed
+  interpretation.
+* *float ↔ float*: widening and narrowing between `f16`, `f32`, `f64`.
+* *enum → tag-integer*: reads the variant index the enum value carries. This is the
+  only direction; an integer never becomes an enum.
+
+The following are legal *only* inside `unsafe`:
+
+* reference → `usize`/`isize` and back (`usize`/`isize` only; no other integer type
+  participates even at the same width);
+* reference → differently-typed reference, same width, including byte references;
+* `f32`/`f64` ↔ equal-width integer (`f64`↔`u64`, `f64`↔`i64`, `f32`↔`u32`,
+  `f32`↔`i32`) — bits preserved, not values.
+
+Everything else is rejected: structs, Strings, arrays, slices, functions, and `bool`
+values do not cast, and no cast reinterprets aggregates.
+
+An ordinary numeric cast over compile-time constants folds at compile time with
+target-width wrapping — `1000 as u8` is the constant `232`, making it a legal global
+initializer. Enum-tag casts and unsafe bitcasts do not fold. A pointer produced from
+an integer or a bitcast is raw: dereferencing it requires `unsafe`, wherever it
+travels afterward.
+
+[source,wfr]
+----
+let narrow = 1000 as u8                 // 232, folded
+let ratio  = 3 as f64                   // 3.0
+let whole  = 3.75 as i32                // 3
+let tag    = color as u64               // the enum variant index
+let bits   = unsafe { 1.0 as u64 }      // 0x3ff0000000000000
+let back   = unsafe { bits as f64 }     // 1.0
+----
+
+None of the unsafe conversions validate addresses, provenance, alignment, or float
+contents. The unsafe block is the programmer's assertion; the compiler checks
+everything it can, and this is the boundary of what it can.
+
+[[sec-calling-convention]]
+=== The internal calling convention
+
+Everything in this section is about how code compiled *together* talks to itself. It
+is not observable through the language — extern calls use the C ABI, and the module
+graph is compiled in one emission context — but it is specified here because object
+level tools (<<sec-tooling>>) depend on it, and because a conforming compiler SHOULD
+follow it to keep that tooling meaningful.
+
+* Every function lowered from Wolframite source — declared functions, lifted
+  closures, compiler-generated prelude and instance functions — takes a leading
+  hidden *environment parameter*. Direct named calls pass null; function-value calls
+  pass the value's `env_ptr` word. `main` is exempt.
+* An internal function returning an aggregate larger than 16 bytes takes a hidden
+  return-slot pointer to caller-allocated storage; smaller aggregates are copied
+  into caller-owned storage immediately after the call.
+* Aggregate arguments of at most 16 bytes are passed as one eight-byte argument per
+  eight bytes of storage; larger aggregates occupy one pointer argument to a
+  caller-made copy. Slice descriptors and function values are exactly two eight-byte
+  arguments.
+* Extern calls are exempt from all of the above: C ABI, visible arguments only.

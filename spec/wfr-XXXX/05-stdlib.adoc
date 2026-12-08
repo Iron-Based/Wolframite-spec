@@ -1,0 +1,193 @@
+[[sec-stdlib]]
+== The runtime library
+
+`wfr_std` is the libc-free runtime linked into every Wolframite executable. The
+compiler emits calls to `wfr_std_*` symbols for the runtime behavior the language
+needs — IO, allocation, regions — and the linker resolves them against a static
+archive. There is no dynamic library, no libc dependency, and no interpreter.
+
+This chapter specifies the runtime's program-facing contract. The reference
+implementation is a static archive built separately and linked in; where an
+implementation detail is visible below (the allocator strategy, buffering), it is
+informative, and the behavioral contract around it is the requirement.
+
+[[sec-runtime-model]]
+=== The runtime model
+
+* Every runtime entry point uses the selected target's native C ABI with only its
+  visible arguments: no closure environment, no hidden return slot, no varargs.
+* `usize` and `isize` are 64-bit on every current target; an address occupies one
+  64-bit register-class slot; `i64` results return in the integer result register.
+* The `wfr_std_` prefix is reserved. User code may *declare* runtime functions with
+  `extern fn` to call them, but a body-bearing function MUST NOT redefine a
+  `wfr_std_*` name, and duplicate declarations are rejected.
+
+Runtime names may also be declared explicitly for direct use — `wfr_std_memcpy` for
+low-level buffer work, the region hooks for diagnostics — and several of them are
+deliberately *not* in the prelude. Manual lifetime operations are a review surface,
+not a convenience: `wfr_std_alloc` and `wfr_std_free` are reachable only through
+explicit extern declarations, and ordinary programs use runtime-owned storage and
+regions instead.
+
+[[sec-runtime-symbols]]
+=== Core contract
+
+The declarations below are the source-level types. Signatures are part of the
+contract: generated code and explicit extern declarations both spell them exactly
+this way.
+
+[source,wfr]
+----
+extern fn wfr_std_alloc(size: usize) -> usize
+extern fn wfr_std_free(address: usize)
+extern fn wfr_std_memcpy(dst: &mut u8, src: &u8, len: usize) -> i64
+extern fn wfr_std_memset(dst: &mut u8, value: u8, len: usize) -> i64
+extern fn wfr_std_write(fd: i64, src: &u8, len: usize) -> i64
+extern fn wfr_std_read(fd: i64, dst: &mut u8, len: usize) -> i64
+extern fn wfr_std_exit(code: i32)
+extern fn wfr_std_region_new() -> usize
+extern fn wfr_std_region_reset(region: usize)
+extern fn wfr_std_allocation_count() -> usize
+----
+
+[[sec-runtime-alloc]]
+==== Allocation
+
+`wfr_std_alloc(size)` returns the address of at least `size` writable bytes, aligned
+to at least 16 bytes, or `0` when `size` is zero, when the request overflows the
+runtime's internal bookkeeping, or when the OS cannot satisfy it. The storage is
+uninitialized; use `wfr_std_memset` to zero it.
+
+`wfr_std_free(0)` does nothing. Every other argument must be the unchanged result of
+a successful `wfr_std_alloc`, and each allocation may be freed at most once. Storage
+remains valid until it is freed, its owning region is reset, or the process exits;
+using it after release or freeing twice violates the contract, and the runtime makes
+no promise about what happens then.
+
+The result is an integer rather than a safe reference so that failure is
+representable. Callers check for zero before converting with an unsafe cast
+(<<sec-casts>>); allocation provenance and lifetime are not tracked across the
+extern boundary.
+
+==== Region arenas
+
+`wfr_std_region_new` creates an arena, makes it the active allocation scope, and
+returns an opaque handle. While an arena is active, every successful nonzero
+`wfr_std_alloc` takes 16-byte-aligned storage from that arena — including
+allocations made by callees and runtime helpers, which is what gives `region` blocks
+their semantics (<<sec-regions>>). Arena chunks come from the OS and do not consume
+their parent arena.
+
+`wfr_std_region_reset(handle)` releases all storage owned by the handle and
+reactivates its parent. The handle must name the innermost active region; any other
+handle terminates with a runtime panic rather than corrupting the arena stack.
+
+`wfr_std_allocation_count` reports live, nonzero allocations from `wfr_std_alloc`,
+excluding region handles and chunk metadata. Resetting a region subtracts exactly
+that region's outstanding allocations, so the count after a balanced region equals
+the count before it (apart from independent allocations). This function exists for
+tests and diagnostics; it is not needed by ordinary programs.
+
+==== Memory operations
+
+`wfr_std_memcpy` copies exactly `len` bytes and returns `len`; source and
+destination must be valid for `len` bytes and MUST NOT overlap. `wfr_std_memset`
+writes the low eight bits of `value` to `len` bytes and returns `len`. A zero length
+performs no memory access and returns `0`. Buffer validity and non-overlap are
+caller invariants: the compiler's own aggregate copies satisfy them by construction,
+explicit callers must establish them themselves.
+
+==== Standard input and output
+
+Descriptors `0`, `1`, and `2` are portable stdin, stdout, and stderr identifiers on
+every target. Other values keep their target-native meaning — a POSIX descriptor on
+Linux, a Win32 handle as `i64` on Windows — and invalid descriptors fail rather than
+being silently redirected.
+
+`wfr_std_write` repeatedly calls the OS until all `len` bytes are accepted, and
+returns `len` or `-1`. `wfr_std_read` attempts to fill the buffer, returning the byte
+count, `0` at immediate end-of-input or for a zero-length request, and `-1` on OS
+error. Interrupted transfers are retried in both cases, and individual OS transfers
+are capped at 1 MiB. For nonzero lengths the buffer must be valid for reading
+(`write`) or writing (`read`). The runtime adds no NUL terminators and does not
+interpret bytes as text.
+
+==== Process exit
+
+`wfr_std_exit(code)` terminates the process immediately. It does not return, run
+Wolframite defers, reset regions, or flush user-space buffers — none are needed,
+because the runtime's output functions are unbuffered across calls. Since extern
+declarations cannot express non-returning functions, source code follows the call
+with `unreachable` where a value-returning control path would otherwise be required:
+
+[source,wfr]
+----
+extern fn wfr_std_exit(code: i32)
+
+fn bail(code: i32) -> i32 {
+    wfr_std_exit(code)
+    unreachable
+}
+----
+
+==== Print routing
+
+The prelude's `print` (<<sec-runtime-prelude>>) lowers to a direct extern call to
+`wfr_std_print`, which writes the string and its trailing newline to stdout through
+`wfr_std_write` on descriptor 1. `wfr_std_print` is an internal runtime helper
+rather than a documented extern entry point; programs that need raw byte output
+declare `wfr_std_write` themselves.
+
+[[sec-runtime-impl-notes]]
+=== Implementation notes
+
+Informative, not required: the reference implementation allocates with
+`GetProcessHeap`/`HeapAlloc` on Windows and a private anonymous `mmap` with a
+two-word mapping header on Linux, calls no libc on either platform, and receives the
+exit status through the exit syscall on Linux and `ExitProcess` on Windows. A
+conforming runtime need only satisfy the behavioral contract above.
+
+[[sec-runtime-extras]]
+=== Convenience exports
+
+Beyond the core contract, the reference archive exports a handful of convenience
+functions documented for completeness. A conforming runtime SHOULD provide them;
+nothing in the language requires them, and programs reach them only through
+explicit `extern fn` declarations.
+
+[cols="1,3"]
+|===
+| Symbol | Behavior
+
+| `wfr_std_write_string(String)` | write a String without a trailing newline
+| `wfr_std_write_bytes(ptr, len)` | write raw bytes to stdout
+| `wfr_std_print_i64` / `print_u64` / `print_f64` / `print_hex` | format into stack
+  storage, then write the value and a newline
+| `wfr_std_panic(String)` | write `panic: ` and the message to stderr, exit status 1
+| `wfr_std_flush()` | no-op; runtime writes are not buffered across calls
+|===
+
+The prelude's `assert` (<<sec-runtime-prelude>>) routes through `wfr_std_assert`,
+which writes an assertion panic and exits with status 1 on a false condition.
+
+[[sec-runtime-conformance]]
+=== Conformance
+
+Which runtime symbols a *compiler* must arrange for follows from what it emits:
+
+* A compiler that supports the IO prelude MUST arrange for `wfr_std_print` (or an
+  equivalent routing) to resolve.
+* A compiler that supports `region` MUST arrange for `wfr_std_region_new` and
+  `wfr_std_region_reset`.
+* A compiler that emits bulk aggregate copies MUST arrange for `wfr_std_memcpy`, and
+  for `wfr_std_memset` if it emits zero-initialization through it.
+* A compiler supporting the runtime prelude string helpers and integer conversion
+  MUST arrange for `wfr_std_string_len`, `wfr_std_string_concat`,
+  `wfr_std_string_compare`, `wfr_std_string_eq`, `wfr_std_itoa`, and `wfr_std_utoa`.
+* A compiler whose prelude includes `assert` MUST arrange for `wfr_std_assert`.
+
+A *runtime archive* that claims conformance to this specification MUST implement
+every symbol in <<sec-runtime-symbols>> with the stated behavior. A runtime MAY
+provide additional `wfr_std_*` symbols; they SHOULD be documented, and their names
+MUST NOT collide with future additions to the contract above (which is one reason
+the prefix is reserved in the first place).

@@ -1,0 +1,567 @@
+[[sec-syntax]]
+== Syntax
+
+This chapter defines the grammar of Wolframite in terms of the tokens of
+<<sec-lexical>>. It is organized bottom-up: declarations, then statements, then
+control flow, then expressions and types.
+
+[[sec-notation]]
+=== Notation
+
+Productions are written in EBNF. Terminals are tokens in `'quotes'`; non-terminals
+are lowercase names. `{ X }` means zero or more, `[ X ]` means zero or one, `|`
+separates alternatives. Where the reference implementation is more permissive than a
+production, the production is authoritative for this draft and the extra permissiveness
+is noted.
+
+[[sec-program]]
+=== Program structure
+
+----
+module       ::= { declaration }
+declaration  ::= function_decl
+               | extern_decl
+               | struct_decl
+               | enum_decl
+               | import_decl
+               | comptime_stmt
+               | test_decl
+               | global_binding
+----
+
+A *module* is one source file. There are no partial files and no header/body split:
+everything a module declares, it declares once, in any order. A module's name is
+derived from its path (<<sec-modules>>).
+
+[[sec-decls]]
+=== Declarations
+
+[[sec-fn-decl]]
+==== Functions
+
+----
+function_decl ::= 'fn' IDENT [ generic_params ] '(' [ params ] ')' [ return_ty ] fn_body
+extern_decl   ::= 'extern' 'fn' IDENT '(' [ params ] ')' [ return_ty ] [ terminator ]
+generic_params ::= '[' IDENT { ',' IDENT } ']'
+params        ::= param { ',' param }
+param         ::= IDENT ':' type_repr
+return_ty     ::= '->' type_repr
+fn_body       ::= block | '=' expression
+----
+
+A function without a return type returns *unit*. The `= expression` shorthand is an
+implicit return; `fn double(x: i32) -> i32 = x * 2` and
+`fn double(x: i32) -> i32 { return x * 2 }` are the same function.
+
+Parameters are immutable. A parameter is an ordinary local binding, and only `mut`
+bindings can be reassigned, so a function body cannot assign to its own parameters.
+
+[source,wfr]
+----
+fn add(a: i32, b: i32) -> i32 { return a + b }
+fn greet() { let msg = "hello" }        // returns unit
+----
+
+An `extern` declaration names a function implemented outside the module:
+
+[source,wfr]
+----
+extern fn wfr_std_print(value: String)
+----
+
+An extern declaration MUST NOT have a body, MUST NOT declare generic parameters, and
+MUST NOT be named `main`. An omitted return type means unit. An extern name is a
+direct callee, not a first-class value: it cannot be passed to a higher-order function
+or converted to a closure (<<sec-externs>>). Extern calls use the target C ABI.
+
+[[sec-struct-decl]]
+==== Structs
+
+----
+struct_decl ::= 'struct' IDENT [ generic_params ] '{' { field } '}'
+field       ::= IDENT ':' type_repr
+----
+
+A `struct` is pure data. There is no method syntax, no `self`, no associated
+functions — behavior lives in free functions over the struct (a design constraint,
+not an accident; see <<sec-removed>> in the rationale notes).
+
+[source,wfr]
+----
+struct Vec2 { x: f64  y: f64 }
+struct Pair[A, B] { first: A, second: B }
+----
+
+Fields are separated by newlines and/or commas; the separator is formally optional
+because a field boundary is always recognizable (a type cannot be followed directly by
+an identifier). The one-line two-space style of the first example above is accepted.
+
+Declaring a `fn` inside a struct body is a parse-time error with a dedicated message:
+structs hold data only.
+
+[[sec-enum-decl]]
+==== Enums
+
+----
+enum_decl ::= 'enum' IDENT [ generic_params ] '{' { variant } '}'
+variant   ::= IDENT [ '(' [ type_repr { ',' type_repr } ] ')' ]
+----
+
+An enum is a closed sum type. Each variant carries zero or more payload types. The
+two enums every program ends up using are ordinary declarations, not builtins:
+
+[source,wfr]
+----
+enum Option[T]    { Some(T)   None }
+enum Result[T, E] { Ok(T)     Err(E) }
+----
+
+Because they are ordinary, any user enum with the same *shape* gets the same behavior
+where behavior depends on shape — `?` propagation in particular (<<sec-question>>).
+
+[[sec-import-decl]]
+==== Imports
+
+----
+import_decl ::= 'import' IDENT { '::' IDENT } [ 'as' IDENT ] terminator
+----
+
+Each component before the last names a subdirectory; `import os::path` loads
+`os/path.wfr` beside the importing file. The optional `as` clause renames the binding.
+The full module semantics — cycle detection, diamond sharing, ambiguity errors — are
+specified in <<sec-modules>>.
+
+[[sec-global-binding]]
+==== Global bindings
+
+A top-level binding has the same syntax as a local one:
+
+[source,wfr]
+----
+let max_retries: i32 = 3        // module constant
+mut counter: i32 = 0            // module-level mutable global
+----
+
+The initializer is required and MUST be comptime-foldable (<<sec-globals>>).
+
+[[sec-test-decl]]
+==== Tests
+
+----
+test_decl ::= 'test' [ string_literal ] block
+----
+
+A test declaration introduces a parameterless, unit-returning body for the test
+runner. The name is optional and diagnostic-only.
+
+[source,wfr]
+----
+test "string helpers" {
+    assert(string_eq(string_concat("a", "b"), "ab"))
+}
+----
+
+Test declarations are compiled in every build — as private functions — but only a
+test-mode build generates the runner that calls them (<<sec-tooling>>).
+
+[[sec-stmts]]
+=== Statements
+
+----
+statement      ::= let_stmt | return_stmt | loop_control | unreachable_stmt
+                 | defer_stmt | expr_stmt
+                 | if_expr | while_stmt | for_stmt | match_expr | block
+
+let_stmt       ::= ( 'let' | 'mut' ) IDENT ( ':' type_repr )? ( '=' expression )? terminator
+return_stmt    ::= 'return' [ expression ] terminator
+loop_control   ::= ( 'break' | 'continue' ) [ IDENT ] terminator
+unreachable_stmt ::= 'unreachable' terminator
+defer_stmt     ::= 'defer' expression terminator
+expr_stmt      ::= expression terminator
+block          ::= '{' { statement | expression } '}'
+terminator     ::= newline | ';'
+----
+
+The binding keyword is the whole story of mutability: `let` binds immutably, `mut`
+binds mutably. There is no `let mut x = ...`; it is `mut x = ...`. A name position
+MAY be `_` to discard the initializer's value.
+
+A binding may omit its initializer only when it declares an explicit type
+(`let x: T;`). Such a *delayed* binding is governed by the definite-initialization
+rules of <<sec-definite-init>>; a binding with neither type nor initializer is a
+compile-time error.
+
+`return` with no expression returns unit. `break` and `continue` optionally name a
+loop label (<<sec-control-flow>>). `defer` registers an expression to run when the
+enclosing scope exits (<<sec-defer>>).
+
+[[sec-control-flow]]
+=== Control flow
+
+----
+if_expr    ::= 'if' expression block ( 'else' ( if_expr | block ) )?
+loop_label ::= IDENT ':'
+while_stmt ::= [ loop_label ] 'while' expression block
+for_stmt   ::= [ loop_label ] 'for' IDENT 'in' expression block
+match_expr ::= 'match' expression '{' [ match_arms ] '}'
+match_arm  ::= pattern [ 'if' expression ] '=>' expression
+pattern    ::= literal | IDENT | '_'
+             | IDENT '(' [ IDENT ] ')'
+----
+
+Braces are mandatory on every `if`, `while`, `for`, and `match` body. There is no
+parenthesized-condition form; `if (x > 0)` parses fine only because parentheses are
+an expression form.
+
+`if` and `match` are expressions: each arm or body yields a value when the construct
+is used in value position, and both arms must produce compatible types. In statement
+position they discard the value.
+
+A `for` loop iterates over a *range* (`for i in 0..10`) or over a *value* providing
+iteration — arrays, slices, and Strings. The iterated expression may be any expression
+of an iterable type; a range is simply an expression built with `..`.
+
+[source,wfr]
+----
+fn abs(x: i32) -> i32 = if x > 0 { x } else { -x }
+
+fn sum_range() -> i32 {
+    mut s: i32 = 0
+    for i in 0..10 { s = s + i }
+    return s
+}
+----
+
+==== Match
+
+Arms are separated by newlines and/or commas, with an optional trailing comma. Arms
+are tried in order. A pattern is one of: a literal, a binding identifier, the
+wildcard `_`, or an enum variant pattern `Name(binding)` that binds the variant's
+single payload. A guard (`if` expression) further constrains the arm.
+
+[source,wfr]
+----
+fn value_or_default(opt: Option[i32]) -> i32 {
+    return match opt {
+        Some(v) => v,
+        None => -1,
+    }
+}
+----
+
+Variant patterns bind exactly one payload. A variant declared with multiple payload
+types cannot be matched by this grammar; its payloads are reached through the tag and
+field-access rules of <<sec-enums-layout>> instead. This is a known gap (see the
+appendix).
+
+==== Loop labels
+
+A prefix label names a loop for targeted control flow:
+
+[source,wfr]
+----
+outer: for i in 0..10 {
+    for j in 0..10 {
+        if i * j > 40 { break outer }
+    }
+}
+----
+
+`break name` and `continue name` target the nearest enclosing loop with that label.
+Label lookup does not cross a function or closure boundary, and labels must be unique
+among the loops enclosing a given statement; sibling loops may reuse a name.
+
+[[sec-exprs]]
+=== Expressions
+
+[[sec-precedence]]
+==== Precedence and associativity
+
+From loosest to tightest. Everything is left-associative except assignment.
+
+[cols="1,2,1"]
+|===
+| Level | Operators | Associativity
+
+| 1 pipeline | `|>` | left
+| 2 range | `..` | left
+| 3 assignment | `=` `+=` `-=` `*=` `/=` | *right*
+| 4 logical or | `||` | left
+| 5 logical and | `&&` | left
+| 6 bitwise or | `\|` | left
+| 7 bitwise xor | `^` | left
+| 8 bitwise and | `&` | left
+| 9 equality | `==` `!=` | left
+| 10 comparison | `<` `>` `<=` `>=` | left
+| 11 shift | `<<` `>>` | left
+| 12 term | `+` `-` | left
+| 13 factor | `*` `/` `%` | left
+| 14 prefix | `-` `!` `~` `&` `&mut` `move` `@name` | —
+| 15 postfix | call `(...)`, index `[...]`, field `.x`, deref `.*`, cast `as T`, `?` | left
+| 16 primary | literals, identifiers, `(expr)`, blocks, closures | —
+|===
+
+Two consequences worth stating outright. First, postfix (level 15) binds tighter than
+prefix (level 14), so `-x as u64` parses as `-(x as u64)`: the cast applies to `x`
+before the negation. Chained casts keep going left-associatively — `x as u64 as u32`
+is `(x as u64) as u32`. Second, pipeline being loosest means `a |> f |> g` chains
+without parentheses and `let x = v |> f` needs none either.
+
+[[sec-expr-grammar]]
+==== Expression grammar
+
+----
+expr         ::= pipe_expr
+pipe_expr    ::= assign_expr { '|>' assign_expr }
+assign_expr  ::= range_expr [ assign_op range_expr ]           -- right-assoc
+range_expr   ::= or_expr [ '..' or_expr ]
+or_expr      ::= and_expr { '||' and_expr }
+and_expr     ::= bit_or_expr { '&&' bit_or_expr }
+bit_or_expr  ::= bit_xor_expr { '|' bit_xor_expr }
+bit_xor_expr ::= bit_and_expr { '^' bit_and_expr }
+bit_and_expr ::= eq_expr { '&' eq_expr }
+eq_expr      ::= rel_expr { ( '==' | '!=' ) rel_expr }
+rel_expr     ::= shift_expr { ( '<' | '>' | '<=' | '>=' ) shift_expr }
+shift_expr   ::= term_expr { ( '<<' | '>>' ) term_expr }
+term_expr    ::= factor_expr { ( '+' | '-' ) factor_expr }
+factor_expr  ::= unary_expr { ( '*' | '/' | '%' ) unary_expr }
+unary_expr   ::= prefix_op unary_expr | cast_expr
+cast_expr    ::= postfix_expr { 'as' type_repr }
+postfix_expr ::= primary { postfix_op }
+postfix_op   ::= '(' [ args ] ')' | '[' expression ']'
+               | '.' IDENT | '.' '*' | '?'
+primary      ::= int_literal | float_literal | string_literal | char_literal
+               | 'true' | 'false' | 'null'
+               | IDENT
+               | '(' expression ')'
+               | block
+               | if_expr | match_expr
+               | closure
+               | comptime_expr | region_expr | unsafe_block
+               | struct_init | array_literal | fn_type_literal
+----
+
+A *block expression* `{ ... }` evaluates to its trailing expression, or unit when it
+has none. Blocks are scopes: bindings declared inside end at the closing brace.
+
+[[sec-closures]]
+==== Closures
+
+----
+closure        ::= '|' [ closure_params ] '|' fn_body
+closure_params ::= closure_param { ',' closure_param }
+closure_param  ::= IDENT [ ':' type_repr ]
+----
+
+Both body forms are legal — `|x| x + 1` and `|x| { ... }` — and a closure with no
+parameters is written `||`. The closing delimiter is always a bare `|`; the parser
+stops before consuming it as a bitwise or.
+
+Closure parameters are immutable bindings. Captures are taken from the enclosing scope
+*by value* into a compiler-built environment record; the capture rules and the
+type-level consequences are in <<sec-closures-semantics>>.
+
+[source,wfr]
+----
+let base = 10
+let add_base = |x| x + base        // captures `base` by value
+----
+
+[[sec-pipeline]]
+==== Pipeline
+
+`lhs |> rhs` threads `lhs` into the right-hand side as an implicit argument. The three
+canonical forms (<<sec-pipe-semantics>>):
+
+[source,wfr]
+----
+speak(d)    ≡  d |> speak          // bare fn name: application
+add(v1, v2) ≡  v1 |> add(v2)       // no hole: prepended as argument 0
+add(v1, v2) ≡  v1 |> add(_, v2)    // one hole: replaces it
+----
+
+`_` as a hole is legal *only* inside a piped call; a `_` argument anywhere else is a
+compile-time error.
+
+[[sec-casts-grammar]]
+==== Casts
+
+`expr as T` converts explicitly. The conversion matrix, the unsafe-only forms, and
+the folding rules are specified in <<sec-casts>>.
+
+[[sec-question-grammar]]
+==== Error propagation
+
+`?` is strictly postfix and binds at the tightest level alongside calls and field
+access. `f()?.g()?` is legal; each `?` applies to its own primary. `x: i32?` is not a
+type and is rejected. See <<sec-question>>.
+
+[[sec-struct-init]]
+==== Struct initializers
+
+----
+struct_init ::= type_ident [ '[' type_args ']' ] '{' [ init_fields ] '}'
+init_fields ::= '.' IDENT '=' expression [ ',' init_fields ]
+----
+
+[source,wfr]
+----
+let v = Vec2{ .x = 1.0, .y = 2.0 }
+let p = Pair{ .first = 1, .second = 2.0 }     // Pair[i32, f64] inferred
+----
+
+Field order is free, all fields are required, and generic arguments are inferred from
+context when omitted.
+
+[[sec-array-slice-grammar]]
+==== Arrays and slices
+
+----
+array_literal ::= '[' [ expression { ',' expression } [ ',' ] ] ']'
+slice_expr    ::= expression '[' '..' ']'
+                | expression '[' expression '..' expression ']'
+----
+
+`[N]T` is a fixed-length array; `[]T` is a slice (a fat pointer). Literals infer their
+length from their element count; an empty literal requires an expected type. The
+element access, bounds, and view rules are in <<sec-arrays>> and <<sec-slices>>.
+
+[[sec-fn-type-grammar]]
+==== Function types
+
+----
+fn_type_literal ::= 'fn' '(' [ type_list ] ')' '->' type_repr
+----
+
+In type position (`x: fn(i32) -> i32`) this is a function type. In expression position
+it denotes the same type as a comptime value; it is not a constructible runtime value
+— an anonymous function is written as a closure.
+
+[[sec-comptime-grammar]]
+==== comptime
+
+----
+comptime_expr ::= 'comptime' expression | 'comptime' block
+comptime_call ::= '@' IDENT [ '(' [ args ] ')' ]
+----
+
+The six builtins and their evaluation rules are fixed in <<sec-comptime>>.
+
+[[sec-region-grammar]]
+==== region
+
+----
+region_expr ::= 'region' IDENT [ ':' type_repr ] block
+----
+
+The optional `: type_repr` is reserved grammar for a future allocator interface and is
+rejected with a diagnostic today. The name identifies the source scope; it is not a
+runtime binding.
+
+[[sec-move-grammar]]
+==== move
+
+`move expression` is a prefix operator at level 14. It is specified with the ownership
+rules in <<sec-moves>>; syntactically it is that simple.
+
+[[sec-unsafe-grammar]]
+==== unsafe
+
+----
+unsafe_block ::= 'unsafe' block
+----
+
+An ordinary block expression in a context where the unsafe-only memory operations are
+permitted (<<sec-unsafe>>).
+
+[[sec-types]]
+=== Types
+
+----
+type_repr   ::= named_type | ref_type | fn_type | array_type | slice_type
+named_type  ::= IDENT [ '[' type_args ']' ]
+ref_type    ::= '&' type_repr | '&' 'mut' type_repr
+fn_type     ::= 'fn' '(' [ type_list ] ')' '->' type_repr
+array_type  ::= '[' expression ']' type_repr
+slice_type  ::= '[' ']' type_repr
+type_args   ::= type_repr { ',' type_repr }
+----
+
+`&T` is a shared reference, `&mut T` an exclusive one; they are distinct types.
+There are no lifetime annotations anywhere in the type grammar — references carry no
+lifetime parameters, and the compiler infers region lifetimes. Pointer-width integer
+aliases `usize`/`isize` are ordinary names, not syntax.
+
+A type reference also appears as the target of an `as` cast, where the same grammar
+applies, including reference targets for the unsafe pointer conversions.
+
+[[sec-grammar-notes]]
+=== Grammar notes and edge cases
+
+The following are the cases that come up in practice. They are consequences of the
+grammar above, collected here because each one has bitten someone.
+
+1. *`=` has two roles.* It introduces a binding when it follows `let name` or
+   `mut name` (possibly with `: T` between), and it assigns to an existing `mut`
+   binding as a right-associative infix operator. The statement form is disambiguated
+   by the leading keyword.
+
+2. *Newline sensitivity.* Statements end at newline or `;`. Parsing continues across
+   newlines inside `(`, `[`, and `{`. Multi-line parameter lists, struct fields, and
+   struct-init fields are legal for this reason.
+
+3. *`fn` in type versus expression position.* `fn(...)` at a type position is a
+   function type; at an expression position it denotes a type value. Disambiguation is
+   purely grammatical: type annotations, parameter positions, return types, and
+   generic arguments all trigger type parsing.
+
+4. *The three roles of `_`.* Statement discard (`let _ = f()`), wildcard pattern
+   (`match x { _ => ... }`), and pipeline hole (`x |> add(_, 1)`). They never
+   interact; context picks one.
+
+5. *`?` is postfix only.* It cannot be applied to a block. `f()?.g()?` is legal and
+   parses left-to-right.
+
+6. *Qualified access versus field access.* `.` after a module binding in call position
+   (`io.print(x)`, `path.join("a", "b")`) is module-qualified access. `.` after a
+   value is *field access only* — there is no method dispatch. `d.speak()` parses as
+   field access followed by a call and is rejected by the semantic passes; the
+   intended forms are `speak(d)` or `d |> speak`.
+
+7. *Precedence guarantees.* Pipeline is loosest (below assignment); range binds
+   looser than assignment, so `for i in 0..n` parses as a range; the `->` of a
+   function type binds loosest on its right, so `fn(A, B) -> C` never swallows a
+   comma.
+
+8. *Closure delimiters.* Closure parameters are never parenthesized. The opening `|`
+   is the delimiter; a bitwise or inside a closure parameter list is impossible
+   because parameters are names with optional types.
+
+9. *Struct and enum separators.* Fields and variants accept newlines, commas, or
+   neither; a trailing comma is fine. A variant's payload list, once the opening `(`
+   appears, is comma-separated types.
+
+[[sec-removed]]
+=== Removed constructs
+
+The object-oriented surface — `class`, `interface`, `impl`, `Self`, inheritance,
+method syntax, dot-call dispatch, computed properties — is not deprecated, it is
+*removed*. Sources using it are parse errors. Each construct has a direct
+replacement:
+
+[cols="1,2,2"]
+|===
+| Removed | Replacement | Example
+
+| `class` + `prop` | `struct` + free functions | `struct Animal { name: String }`
+| inheritance | composition | `struct Dog { animal: Animal, breed: String }`
+| `impl Type { ... }` | free functions over the type | `fn speak(p: Person) -> String`
+| `interface` | comptime generic constraints | `fn greet[T](p: T) -> String`
+| `&impl Speakable` fat pointers | plain function values | `fn greet(s: fn(Person) -> String)`
+| `Self` / `self` | explicit receiver parameter | `fn speak(v: Vec2)`
+| `recv.method(a, b)` | free call or pipeline | `method(recv, a, b)`, `recv \|> method(a, b)`
+|===
+
+The mapping rule: the old receiver becomes the first parameter; the old
+`recv.method(a, b)` becomes `method(recv, a, b)`. Mutation goes through `&mut`:
+`fn push(v: &mut Vec2, d: f64) { v.* = ... }`.

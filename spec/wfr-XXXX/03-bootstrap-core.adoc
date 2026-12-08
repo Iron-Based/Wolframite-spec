@@ -1,0 +1,554 @@
+[[sec-core]]
+== Static semantics and compilation
+
+This chapter is the contract for the compiler itself. Given a module graph that
+satisfies the grammar of <<sec-syntax>>, a conforming compiler MUST either produce a
+correct executable (or relocatable object) or reject the program with diagnostics
+identifying where the rejection happened. Silently accepting a program that violates
+a MUST in this chapter is nonconformant; so is silently miscompiling one.
+
+The chapter is ordered roughly as the compiler itself runs: modules and names first,
+then types, then the checks that need flow analysis, then the constructs that exist
+mostly at compile time (generics, comptime), then the semantic rules for individual
+syntactic forms.
+
+[[sec-compilation-model]]
+=== The compilation pipeline
+
+Compiling a program consumes a root module and produces machine code. The stages are
+fixed, in this order:
+
+1. *Lexing and parsing* of every reachable module (<<sec-lexical>>, <<sec-syntax>>).
+2. *Import resolution*, which turns the entry module into a module graph
+   (<<sec-modules>>).
+3. *Name resolution and type checking* across the whole graph, including generic
+   instantiation and comptime evaluation (this chapter).
+4. *Lowering and code generation*, producing object code per <<sec-memory>> and
+   <<sec-platform>>.
+5. *Linking* against the runtime archive (<<sec-stdlib>>).
+
+A conforming compiler MUST perform every check stated in this chapter before emitting
+code. It MAY reorder, merge, or re-run these stages internally, and it MAY continue
+past a first error to report more, but a program containing any error described here
+MUST NOT produce an executable.
+
+Every diagnostic MUST identify the originating file, line, and column. This holds
+across the whole graph, including errors in imported modules and in monomorphized
+generic instances; the diagnostic for a constraint failure inside a generic should
+point at the instantiation site as well as the declaration.
+
+[[sec-modules]]
+=== Modules and the import graph
+
+One file is one module; the module's name is derived from its path. An import
+declaration loads another module and binds it:
+
+[source,wfr]
+----
+import math                     // math.wfr beside this file
+import os::path                 // os/path.wfr beside this file
+import util::helpers as u       // util/helpers.wfr, bound as `u`
+----
+
+The rules:
+
+* Each component before the last names a subdirectory relative to the file containing
+  the import; the last component names `<last>.wfr` in that directory.
+* Imports are followed recursively. Each normalized file path is loaded exactly once,
+  so diamond imports share one module, one set of declarations, and one generic
+  instantiation cache.
+* An import edge to a module already being loaded is an *import cycle* and MUST be
+  rejected, with the diagnostic naming the cycle at the importing declaration.
+* An unreadable or missing file is a compile error.
+
+The import binds the target module's final path component, or the `as` alias, as a
+*module symbol* in the importing module's root scope. It does not flatten the
+target's declarations into the importer's namespace. Members are reached through the
+binding: `math.abs(-5)`, `path.increment(1)`, `u.identity[i32](1)`. The same binding
+carries type names: `let p: types.Pair[i32, i32] = types.make_pair(1, 2)`.
+
+Every user-written declaration is exported. There is no `pub` keyword and no
+visibility annotation; a future revision may add visibility, but this draft assumes
+none (see the appendix).
+
+Name conflicts around imports MUST be rejected:
+
+* two imports binding the same name (even to different paths), unless disambiguated
+  with `as`;
+* a non-import declaration colliding with an import binding.
+
+Cross-module calls lower as ordinary direct calls; a generic declaration is
+instantiated once per argument list regardless of which module used it, and the
+instance is compiled in its *defining* module's context. Nominal type identity
+includes the defining module (<<sec-type-identity>>), so `module_a.Pair[i32]` and a
+hypothetical `module_b.Pair[i32]` are different types even with identical
+declarations.
+
+[[sec-names]]
+=== Names and scopes
+
+Each module has a root scope containing its declarations and the prelude
+(<<sec-prelude>>). Blocks introduce nested scopes. Rules that hold everywhere:
+
+* A local binding shadows a global of the same name; the reverse is never possible.
+* Functions, types (struct and enum), and global bindings share one namespace. There
+  is no separate type namespace and no method namespace.
+* There is no overloading: at most one function per name per module. Specialization
+  by type is expressed with generics; specialization by value does not exist.
+* Prelude names MUST NOT be redefined or shadowed at any scope
+  (<<sec-prelude-reservation>>).
+
+[[sec-type-system]]
+=== Types
+
+[[sec-primitive-types]]
+==== Primitive and alias types
+
+[cols="1,3"]
+|===
+| Name | Meaning
+
+| `i8 i16 i32 i64` | signed integers, two's complement
+| `u8 u16 u32 u64` | unsigned integers
+| `f16 f32 f64` | IEEE-754 binary floats
+| `bool` | boolean, one byte wide
+| `char` | alias for `u8`; the type of character literals
+| `String` | alias for `[]u8`
+| `usize` `isize` | unsigned/signed integer with the target pointer width
+  (`u64`/`i64` on every current target)
+|===
+
+`char` and `String` are *exactly* their aliases: no distinct semantic type, no
+distinct ABI, no separate literal form. `usize`/`isize` are ordinary integer types
+for every rule of this chapter, and they are the only integer types that participate
+in pointer conversion (<<sec-casts>>).
+
+[[sec-type-identity]]
+==== Type identity
+
+Structs and enums are nominal: a type is identified by its declaration together with
+its defining module. Two structurally identical declarations in different modules are
+different types. Generic applications are identified by the declaration plus the
+*fully substituted* argument list: every occurrence of `Option[i32]` in a program
+names one type.
+
+Function types are structural: `fn(i32) -> i32` is one type everywhere it appears.
+Two function types are equal when their parameter lists and return types are pairwise
+equal. A closure's captured environment is not part of its type.
+
+Distinct integer types differ when their widths or signednesses differ. There is no
+implicit conversion between them (<<sec-int-typing>>).
+
+[[sec-int-typing]]
+=== Integer literals and strict widths
+
+Without an expected numeric type, an integer literal has type `i32`. In an expected
+integer context, the literal is typed *as that type directly* — this is inference, not
+a runtime conversion. The expected type propagates through parentheses, unary numeric
+operators, arithmetic expressions, assignment right-hand sides, initializers, call
+arguments, and returns:
+
+[source,wfr]
+----
+let wide: u64 = 42              // literal is u64
+let z = x + 10                  // 10 adopts i32 from x
+----
+
+Once an expression has a typed integer value, no conversion is implicit. Arithmetic,
+bitwise, shift, and comparison operands MUST have identical integer types;
+initialization, assignment, argument passing, and returns MUST match the destination
+type exactly. Every widening, narrowing, or signedness change requires `as`. Pointer
+arithmetic is the one exception: the offset operand of `p + i` may be any integer
+type (<<sec-pointer-arith>>).
+
+When exactly one operand of a numeric binary expression is a *literal-only*
+expression, it adopts the other operand's numeric type, in either source order.
+Explicitly typed operands and `as` results never adopt a sibling's type — context
+cannot silently legalize a mixed-width expression.
+
+[source,wfr]
+----
+let small: i32 = 5
+let large: i64 = 10
+let bad = small + large         // compile error: i32 + i64
+let ok = small + 1              // fine: literal adopts i32
+let ok2 = small as i64 + large  // fine: explicit
+----
+
+A mixed-width diagnostic MUST identify both types and SHOULD recommend `as`.
+
+[[sec-bindings]]
+=== Bindings, assignment, and initialization
+
+`let` binds immutably and `mut` mutably; assignment is only legal to `mut` bindings,
+apart from the first assignment to a delayed binding. The target of an assignment is
+a *place*: a local or parameter binding, a field, an index, or a dereference. A
+compound assignment (`+=` and friends) reads the target and is therefore an
+assignment *and* a use.
+
+[[sec-definite-init]]
+==== Definite initialization
+
+A binding declared without an initializer MUST have an explicit type. It is then
+*uninitialized* until a direct assignment to its name completes. The following are
+read-rule consequences, all compile-time:
+
+* Any read of an uninitialized binding is an error. A compound assignment counts as a
+  read and cannot initialize.
+* Field, index, and dereference writes do not initialize their root binding.
+* After an `if`, a binding is initialized only if *every* reachable continuation
+  assigns it. A branch ending in `return`, `unreachable`, `break`, or `continue`
+  contributes no fallthrough state.
+* A `match` join includes every arm that can fall through; unguarded `_`, or unguarded
+  arms covering every variant of one enum, make the join unconditional.
+* Loop bodies are optional for the post-loop state: assignment only inside a loop
+  body does not initialize after the loop. The right operand of `&&`/`||` is likewise
+  optional at its join.
+* Creating a closure reads every binding it captures; capturing an uninitialized or
+  maybe-initialized binding is an error even if the closure is never called.
+* A binding that is never read requires no assignment.
+
+The analysis runs on generic bodies before instantiation and has no runtime
+representation: there is no language-level notion of an implicitly zeroed binding.
+
+[[sec-globals]]
+==== Module-level globals
+
+A top-level `let name = init` is an immutable module constant; a top-level
+`mut name: T = init` is a mutable global. Globals are visible to every function in
+the module regardless of declaration order, share the module namespace, and may be
+shadowed by locals.
+
+The initializer is mandatory and MUST be comptime-foldable: literals; scalar unary
+and binary operations over constants; `comptime` expressions and the six comptime
+builtins; fixed-length array literals; and struct literals with constant fields.
+Runtime calls, local reads, address-of, and control flow are not valid initializer
+syntax in this draft.
+
+Assignment to an immutable global is an error. The address of a global (or of a
+global's field or element) is a static address: it escapes freely, unlike the address
+of local storage (<<sec-references>>).
+
+[[sec-functions]]
+=== Functions and function values
+
+A function declaration introduces a function and a value of its function type.
+Any non-generic function may be referenced by name in value position:
+
+[source,wfr]
+----
+fn apply(f: fn(i32, i32) -> i32, x: i32, y: i32) -> i32 { return f(x, y) }
+apply(add, 2, 3)                // `add` used as a fn(i32, i32) -> i32 value
+----
+
+The rules:
+
+* A generic function name in value position requires type arguments (`curry(first[i32])`);
+  a bare reference is an error.
+* `main` MUST NOT be referenced as a value.
+* A function value is a two-word record `{fn_ptr, env_ptr}` (<<sec-fn-value-layout>>).
+  Equality (`==`, `!=`) compares both words; no other operation applies.
+
+[[sec-entry-point]]
+==== The entry point
+
+The entry module MUST declare `fn main`. It is exempt from the internal calling
+convention and is emitted with standard entry semantics. A `main` that returns `i32`
+supplies the process exit status; a unit `main` has unspecified exit status in this
+draft (see the appendix). The exit status of a program that terminates by trap is the
+target's trap behavior (<<sec-traps>>).
+
+Calls to `main` from within the program are ordinary calls. The runtime contract's
+`wfr_std_exit` (<<sec-stdlib>>) terminates without running defers or region cleanup;
+source code follows it with `unreachable` where a value-returning path is otherwise
+required.
+
+[[sec-externs]]
+==== Extern declarations
+
+An `extern fn` declares a function with a signature and no body. Parameter and return
+types are checked like any signature at every call site. Constraints:
+
+* No generic parameters, no body (block or shorthand), not named `main`.
+* The extern name is a direct callee only. Taking its address, passing it where a
+  function value is expected, or converting it to a closure is an error.
+* Direct and pipeline calls lower to extern calls with *only* the visible arguments:
+  no hidden environment, no internal return slot. The call uses the target C ABI.
+* A body-bearing function cannot redefine a `wfr_std_*` name, and duplicate
+  declarations (including repeated extern declarations) are rejected.
+
+A non-void extern call produces a value usable by later instructions; aggregate
+returns beyond scalars and references keep the extern C ABI and do not participate in
+the internal large-return protocol (<<sec-calling-convention>>).
+
+[[sec-generics]]
+=== Generics and monomorphization
+
+Generics are compile-time only. There is no runtime type information, no runtime
+dispatch, and no reflection beyond the comptime builtins. Generic parameters may be
+declared on functions, structs, and enums:
+
+[source,wfr]
+----
+fn first[T](xs: []T) -> T { return xs[0] }
+struct Pair[A, B] { first: A, second: B }
+enum Option[T] { Some(T) None }
+----
+
+* Generic parameters have no bounds syntax (`T: Bound` does not exist). Constraints
+  are expressed by comptime code inside the body (<<sec-comptime>>).
+* A generic application supplies *all* arguments: `Option[i32]`. There are no default
+  type arguments and no partial application of types.
+* At a call with omitted type arguments, each parameter appearing in a parameter type
+  is unified from the corresponding argument type. A parameter occurring only in the
+  return type is *not* inferable and must be spelled: `empty[i32]()`. Inference is
+  one-directional, argument to parameter; it never consults the expected result type.
+* A use of `Name[A]` behaves as if the declaration were cloned and every parameter
+  rewritten to `A`, then name-resolved and type-checked like ordinary code. Each
+  distinct (declaration, argument list) pair is one instance; struct/enum instances
+  with the same pair are the same type.
+* Generic recursion terminates: an instance whose body references another instance
+  resolves through the instance table, and self-recursive instances are one cached
+  entity. Implementations MUST give identical instances identical type identity and
+  SHOULD share one compiled copy.
+
+Constraint failures surface at instantiation: a `comptime` condition that fails on
+the substituted types — typically `@assert` or a `comptime if` guard — is a compile
+error naming the constraint and the substituted type.
+
+*Specialization* is `comptime if` over the substituted types:
+
+[source,wfr]
+----
+fn describe[T](v: T) -> String {
+    comptime if @hasField(T, "len") {
+        return "sized"
+    } else {
+        return "plain"
+    }
+}
+----
+
+Both branches type-check after substitution; dead comptime branches are pruned.
+
+The name a compiler uses internally for an instance (its mangled symbol) is not
+observable through the language and is not specified. Instance names MUST be
+collision-free across modules; implementations SHOULD follow a deterministic scheme
+so that object-level tools (<<sec-tooling>>) produce stable output.
+
+[[sec-comptime]]
+=== Comptime
+
+`comptime expression` and `comptime { statements }` execute during compilation. The
+comptime value language is deliberately small: literals, scalar operations, arrays,
+struct literals, type values, and the builtins below. Comptime code that performs
+runtime-only operations (IO, region use, `?`) is rejected.
+
+The builtin roster is *closed* — exactly six, each prefixed with `@`:
+
+[cols="1,2,3"]
+|===
+| Builtin | Result | Behavior
+
+| `@typeOf(x)` | a type value | the type of expression `x`
+| `@sizeOf(T)` | `u64` | byte size of `T` per <<sec-layout>>
+| `@alignOf(T)` | `u64` | natural alignment of `T`
+| `@hasField(T, "name")` | `bool` | true iff `T` is a struct (or instantiated
+  generic struct) with a field of that name
+| `@field(x, "name")` | the field's type | field access by dynamic name; the name is
+  comptime-known; the whole builtin is comptime when `x` is comptime
+| `@assert(cond [, "msg"])` | unit | comptime only; a false condition is a compile
+  error carrying the message when given
+|===
+
+`@assert` is the failure primitive: a false condition stops compilation at that
+point. Constraints on generic parameters are written with these builtins and checked
+after substitution (<<sec-generics>>).
+
+[NOTE]
+====
+There is no `@offsetOf`, no `@bitSizeOf`, and no enum introspection. This is
+deliberate: the roster is closed until a concrete need is demonstrated, and each
+addition is a language decision, not a library convenience.
+====
+
+[[sec-closures-semantics]]
+=== Closures
+
+A closure `|p1, ..., pn| body` is a function value plus a captured environment.
+
+* The *capture set* is the set of identifiers used free in the body — not bound by
+  the closure's own parameters, an inner block, a nested closure, a `let`, a match
+  pattern, or a loop variable. Module-level functions, type names, and enum variants
+  are not captured; they resolve statically.
+* Captures are taken **by value** when the closure literal evaluates. The compiler
+  builds an environment record whose layout follows <<sec-struct-layout>>. A captured
+  `mut` binding is copied too: the copy inside the environment is mutable when the
+  body assigns to it, and that mutation *never* aliases the outer binding. There is
+  no by-reference capture in this language.
+* Capturing a closure value captures the whole record (both words).
+* A closure's type is its parameter and return types. The capture set is not part of
+  the type: two closures with the same signature are the same type.
+* A closure coerces to a `fn(T) -> U` type by ordinary assignment when the parameter
+  counts match and the types unify. A closure with inferred parameter types is typed
+  against the expected function type when the context fixes one; otherwise parameter
+  types are inferred from the body, and if that fails the program is rejected —
+  parameters never silently default.
+* Closures may close over closures; inner captures are by-value copies of the outer
+  environment's contents, so an inner environment is self-contained.
+
+Where the environment record lives (stack, region, or heap) is a lowering decision
+with observable memory consequences, specified in <<sec-env-placement>>. The
+*language-level* consequence is limited: closure-local mutation does not escape, and
+a closure that outlives its creating frame has its environment allocated in a region
+or on the heap.
+
+[[sec-control-flow-semantics]]
+=== Control flow semantics
+
+* Blocks are scopes and block expressions yield their trailing expression.
+* `break`/`continue` without a label target the innermost enclosing loop of the same
+  function or closure; any other use is an error. `break` exits the loop; `continue`
+  re-checks a `while` condition or runs a `for` increment before the next iteration.
+* Labeled transfers target the nearest enclosing loop with the given label
+  (<<sec-control-flow>>). Deferred expressions in every scope exited by the transfer
+  run before control moves (<<sec-defer>>).
+* `unreachable` is a statement legal in a function or closure of any return type. It
+  produces no value, terminates the block, and lowers to a trap (<<sec-traps>>) with
+  no fallthrough return on that path.
+
+[[sec-question]]
+=== Error propagation
+
+`x?` unwraps a two-variant enum value. It applies to any instantiated enum with
+exactly two variants where exactly one variant has exactly one payload field:
+
+* the single-payload variant is the *success* variant; its payload type is the type
+  of `x?`;
+* the other variant is the *error* variant, with zero or one payload fields.
+
+`Result[T, E]` and `Option[T]` satisfy this by shape. There is no hard-coded
+`Result`/`Option`: shape decides, and a three-variant enum or a two-variant enum with
+payloads on both sides is rejected.
+
+Type rules:
+
+* The enclosing function's (or closure's) return type MUST be an instance of the
+  *same enum declaration*. `?` in a unit-returning or differently-typed function is
+  an error. There is no cross-enum coercion and no `From`-style conversion.
+* On the error variant, the function returns early, constructing the enclosing return
+  type from the operand's error payload; when both have payloads, the payload types
+  must be equal.
+* For a zero-field error variant (`None`), propagation carries no payload and no
+  equality is required.
+* `?` is not legal in comptime contexts and not legal in unit-returning functions.
+
+[source,wfr]
+----
+fn load_config() -> Result[Config, String] { ... }
+
+fn main() -> Result[i32, String] {
+    let cfg = load_config()?     // early-returns Err(String) on failure
+    return Ok(cfg.port)
+}
+----
+
+Lowering is a branch-to-return: the success path continues without a call, the error
+path is a single conditional branch plus a return. Exhaustiveness checking of
+explicit `match` is unaffected.
+
+[[sec-pipe-semantics]]
+=== Pipeline semantics
+
+`lhs |> rhs` is a pure desugaring performed before anything else sees it:
+
+[cols="1,2"]
+|===
+| Form | Meaning
+
+| `lhs \|> f` where `f` is a bare function name or function value | `f(lhs)`
+| `lhs \|> f(a, b)` with exactly one `_` argument | `f(lhs, b)` — the piped value
+  replaces the hole
+| `lhs \|> f(a, b)` with no hole | `f(lhs, a, b)` — prepended as argument 0
+|===
+
+More than one `_` in a piped call is an error, and a `_` argument outside a pipeline
+is an error. Chained pipes desugar inside-out: `v |> f |> g` is `g(f(v))`. The piped
+value's type must unify with the hole position (or parameter 0); generic callees
+instantiate as they would at a direct call, and the pipeline's type is the callee's
+return type.
+
+`|>` is the syntactic form of the prelude's `pipe(x, f)`, which is the first-class
+form (<<sec-prelude>>).
+
+[[sec-prelude]]
+=== The prelude
+
+The prelude is compiler-implicit: no source file, no import, no special tokens. The
+names below are predeclared in every module's root scope. They are generic functions
+instantiated by the ordinary machinery, and they compile through the same closure
+mechanism as user code.
+
+[[sec-prelude-reservation]]
+==== Reservation
+
+The names `id`, `pipe`, `compose`, `curry`, `uncurry`, `print`, `assert`,
+`string_len`, `string_concat`, `string_compare`, `string_eq`, `itoa`, and `utoa`
+MUST NOT be redefined or shadowed at any scope. A redefinition is a compile error.
+This reservation is absolute in this draft; if a future revision relaxes it, it will
+say so here.
+
+[[sec-composition-prelude]]
+==== Composition prelude
+
+[cols="1,2,2"]
+|===
+| Name | Signature | Expansion
+
+| `id(x)` | `fn(T) -> T` | `x`
+| `pipe(x, f)` | `fn(T, fn(T) -> U) -> U` | `f(x)`
+| `compose(f, g)` | `fn(fn(B) -> C, fn(A) -> B) -> fn(A) -> C` | `\|x\| f(g(x))`
+| `curry(f)` | `fn(fn(A, B) -> R) -> fn(A) -> fn(B) -> R` | `\|a\| \|b\| f(a, b)`
+| `uncurry(h)` | `fn(fn(A) -> fn(B) -> R) -> fn(A, B) -> R` | `\|a, b\| h(a)(b)`
+|===
+
+Each is a source expansion — it is *equivalent to* the closure on the right — so all
+of them lower through the closure machinery. When the operands are statically known
+function names, the inner calls lower as direct calls.
+
+[[sec-runtime-prelude]]
+==== Runtime prelude
+
+[cols="1,2,2"]
+|===
+| Name | Signature | Behavior
+
+| `print(x)` | `fn(String)` | writes `x` plus a newline to stdout, via
+  `wfr_std_print` (<<sec-stdlib>>)
+| `assert(cond)` | `fn(bool)` | runtime assertion: a false condition writes an
+  assertion panic and exits with status 1, via `wfr_std_assert`
+| `string_len(x)` | `fn(String) -> i64` | byte length
+| `string_concat(a, b)` | `fn(String, String) -> String` | allocates and returns the
+  concatenation; runtime-owned
+| `string_compare(a, b)` | `fn(String, String) -> i32` | `-1`, `0`, or `1`,
+  lexicographic byte order
+| `string_eq(a, b)` | `fn(String, String) -> bool` | byte equality
+| `itoa(v)` / `utoa(v)` | `fn(i64) -> String` / `fn(u64) -> String` | base-10 decimal
+  string, runtime-owned, `-` for negative signed inputs
+|===
+
+`print` and the other runtime prelude functions are runtime-only: any comptime use is
+a compile error. `itoa`/`utoa` results are ordinary Strings — printable, comparable,
+indexable, sliceable — and allocation failure terminates the process rather than
+returning a null slice.
+
+[[sec-diagnostics]]
+=== Diagnostics
+
+Beyond the required source locations of <<sec-compilation-model>>, this draft makes
+two soft requirements. Diagnostics SHOULD be actionable: a mixed-width integer error
+names both types and suggests `as`; a borrow conflict carries a note at the earlier
+borrow (<<sec-borrows>>); a move error carries a note at the move that invalidated
+the binding. And diagnostic wording SHOULD reflect the language's actual model —
+"method", "interface", "class", "Self", and "vtable" do not appear in messages,
+because those constructs do not appear in the language.

@@ -1,0 +1,136 @@
+[[sec-platform]]
+== Platform model
+
+The language is designed to be portable; the reference toolchain currently is not,
+in the sense that exactly one processor architecture is supported. This chapter
+fixes the observable platform-dependent facts, states what an implementation must
+do about them, and marks the forward-looking pieces honestly.
+
+[[sec-targets]]
+=== Targets
+
+This draft specifies x86-64 targets only: little-endian, 64-bit pointers, two's
+complement integers. An implementation MUST either implement the x86-64 semantics
+of this document or decline the target; supporting additional architectures is
+allowed but their behavior is outside this draft.
+
+[cols="1,3"]
+|===
+| Property | Value on all current targets
+
+| pointer width | 64 bits
+| `usize` / `isize` | 64 bits (`u64` / `i64`)
+| byte order | little-endian
+| integer representation | two's complement
+| float representation | IEEE-754 binary16 / binary32 / binary64
+|===
+
+Cross-compilation SHOULD be supported: building a Windows executable from a Linux
+host and vice versa involves no target-specific source changes, and the reference
+toolchain treats the target as a build option, not a source property. Source code
+that inspects the target at comptime can do so only through `@sizeOf`/`@alignOf`
+on `usize`-dependent types; there is no `@target` builtin in this draft.
+
+[[sec-representation]]
+=== Primitive representation
+
+The primitive types have these representations, observable through `@sizeOf`,
+`@alignOf`, and unsafe access:
+
+[cols="1,2,2"]
+|===
+| Type | Size | Notes
+
+| `i8`–`i64`, `u8`–`u64` | 1, 2, 4, 8 bytes | two's complement
+| `f16`, `f32`, `f64` | 2, 4, 8 bytes | IEEE-754
+| `bool` | 1 byte | stored as 0/1
+| `char` | 1 byte | alias of `u8`
+| `&T`, `&mut T` | 8 bytes | address, never null
+| `[]T`, `String` | 16 bytes | descriptor: pointer at 0, length at 8
+| `fn(A) -> R` | 16 bytes | `{fn_ptr, env_ptr}` record
+| `[N]T` | `N × sizeOf(T)`, rounded | packed when `T` is a byte type
+|===
+
+Struct and enum layout follows <<sec-layout>> and is target-independent given the
+table above.
+
+[[sec-traps]]
+=== Traps
+
+Three language behaviors trap, and their native encoding is specified so that a
+crash is recognizable in a debugger:
+
+* `unreachable` executed at runtime;
+* a failed array, slice, or range bounds check (<<sec-arrays>>, <<sec-slices>>);
+* a dense integer `match` whose scrutinee falls outside the compiled dispatch table,
+  when the implementation uses table dispatch (below).
+
+On native x86-64 targets, a trap MUST be emitted as the `int3` instruction
+(`0xCC`). An implementation that lowers the language to an interpreter or simulator
+SHOULD report a distinguished hard error (the reference IR simulator stops with
+`Trap`).
+
+Trap behavior is deliberately raw: no message, no handler, no unwinding. A trapped
+program's exit status is the target's breakpoint convention.
+
+[[sec-dispatch]]
+=== Integer match dispatch
+
+An implementation MAY lower an integer `match` with at least eight unique,
+consecutive literal arms and no guards or wildcard as an indexed dispatch table
+rather than a compare ladder. Source arm order is irrelevant in that form: the table
+is sorted into value order and indexed by `scrutinee - first_value`, and a scrutinee
+outside the range traps (<<sec-traps>>). Because the out-of-range behavior is a
+trap, this optimization is observable and therefore constrained: an implementation
+MUST NOT apply it to a match where out-of-range flow is reachable and untrapped.
+
+[[sec-objects]]
+=== Object formats and linking
+
+The compiler emits *relocatable object files* directly — ELF64 relocatable on
+Linux, PE/COFF on Windows — and the executable is produced by linking those objects
+against the runtime archive. An implementation SHOULD NOT require an external
+assembler or linker to build a Wolframite program; the reference toolchain performs
+both steps itself, which is what makes cross-compilation and reproducible builds
+tractable.
+
+Function calls and data references between objects use the platforms' standard
+relocation kinds (PC-relative call relocations, absolute 64-bit data addresses).
+Symbol names of compiler-internal entities are unspecified (<<sec-generics>>); the
+entry point's symbol follows the target's convention.
+
+[[sec-system-abi]]
+=== System ABI notes
+
+For implementers, the register assignment the internal convention produces
+(<<sec-calling-convention>>) maps onto the target system ABI as follows.
+Informative; the language cannot see it.
+
+* *SysV (Linux):* the first six integer/pointer arguments go in RDI, RSI, RDX, RCX,
+  R8, R9, then stack slots. Floating-point arguments use the SSE registers.
+* *Win64 (Windows):* RCX, RDX, R8, R9, then stack slots, with the 32-byte shadow
+  space reserved at every call site.
+
+Function entry spills and call-site setup use the same expanded parameter list on
+both paths; the differences are confined to register selection and shadow space.
+
+[[sec-freestanding]]
+=== Freestanding and EFI targets
+
+This section is forward-looking and carries no MUST. The language's runtime contract
+was written to be reimplementable: a freestanding target (a bootloader, an EFI
+application, an embedded controller) needs a `wfr_std` that provides the same
+symbols with the same behavior over different OS-less plumbing — firmware calls for
+IO, a bump allocator over known RAM for `alloc`. Programs that stick to the
+contract should run unmodified; programs that declare raw OS symbols obviously will
+not.
+
+An implementation targeting freestanding environments SHOULD:
+
+* keep the core contract's failure semantics (zero on failure, non-returning exit);
+* document which descriptors exist and what backs them;
+* state its memory ceiling for region arenas.
+
+Whether the reference toolchain grows an EFI target, and what the target triple
+looks like, is undecided (see the appendix). The specification leaves room rather
+than promising.

@@ -1,3 +1,207 @@
-= Wolfraite Standard XXXX
+= Wolframite Language Specification
+Iron-Based
+:revdate: 2026-12-08
+:revremark: Draft
+:toc: left
+:toclevels: 3
+:sectnums:
+:sectnumlevels: 3
+:source-highlighter: coderay
+:icons: font
+:experimental:
+:example-caption: Example
 
-(its XX because the syntax hasn't been stabalized yet. I doubt I'll freeze syntax before the end of 2026)
+[abstract]
+This document specifies the Wolframite programming language: its lexical structure,
+its grammar, the static and runtime semantics a compiler must implement, the runtime
+library contract, and the platform model. It is a draft. Nothing in it is frozen.
+
+[preface]
+[[sec-introduction]]
+== Introduction
+
+Wolframite is a systems programming language: ahead-of-time compiled, no garbage
+collector, no virtual machine. It is also a language that grew out of a functional
+rewrite of an imperative one, and it shows. Bindings are immutable unless you ask
+for mutability. Errors are values, matched or propagated. Functions are values,
+closures are plain records, and generics compile away entirely. There are no
+classes, no interfaces, no method dispatch, and no lifetime annotations; memory is
+managed with value semantics, explicit moves, and region-scoped arenas.
+
+If you are reading this to write Wolframite, chapters 1 and 2 are the language, and
+the rest tells you what the compiler owes you. If you are reading it to *implement*
+the language: chapters 1 through 4 are the obligations, chapter 5 is what your
+generated code links against, and chapter 6 is the platform you emit for. Chapter 7
+is optional tooling, specified so that reimplementations can match the workflow
+rather than merely the language.
+
+This document is a working draft with the working identifier *wfr-XXXX*. The `XXXX`
+is not a typo standing in for a year: the syntax has not been frozen, so there is no
+year to stamp yet. Everything normative in here describes where the language is
+*expected* to land; until a revision declares the syntax stable, no implementation
+or program claims conformance to this document in any formal sense.
+
+[preface]
+[[sec-conformance]]
+== Conformance
+
+[[sec-keyword-conventions]]
+=== Requirement keywords
+
+The key words *MUST*, *MUST NOT*, *SHOULD*, *SHOULD NOT*, and *MAY* are to be
+interpreted as follows when they appear in capital letters in a normative clause:
+
+[cols="1,3"]
+|===
+| Keyword | Meaning
+
+| *MUST* / *MUST NOT*
+| an absolute requirement (or prohibition) of this specification
+
+| *SHOULD* / *SHOULD NOT*
+| a strong recommendation; a valid reason to deviate may exist, but the full
+  implications must be understood and weighed
+
+| *MAY*
+| a genuinely optional behavior
+|===
+
+The convention follows RFC 2119 in spirit, with the usual draft-era caveat: this
+document *describes* obligations but binds no one. Its MUSTs are requirements on
+the future stable specification, not a contract with today's implementations.
+Requirement-bearing clauses appear in every chapter; informative material (notes,
+rationale, implementation remarks) never carries them.
+
+[[sec-conformance-targets]]
+=== Conformance targets
+
+"An implementation" means different things in different chapters. Three targets are
+defined, and each clause applies to whichever target it names.
+
+*Compliant compiler.* A front end and code generator that, given a module graph,
+either rejects it with diagnostics or produces object code implementing the
+semantics of <<sec-core>> and <<sec-memory>> on a target of <<sec-platform>>. This
+is the target the MUST-weight of this specification is aimed at: the lexical
+structure, the grammar, the static semantics, and the observable memory behavior are
+all compiler obligations.
+
+*Compliant runtime.* The `wfr_std` archive of <<sec-stdlib>>. Its obligations are
+the symbol contract and the behavioral rules of that chapter — the parts of the
+language the compiler cannot implement alone, such as IO and regions.
+
+*Compliant tool.* A program matching the interfaces of <<sec-tooling>>. Tools carry
+SHOULD-level obligations only; the specification of the language is complete without
+them.
+
+The obligations, summarized as a checklist:
+
+[cols="1,2,3"]
+|===
+| Target | MUST (summary) | SHOULD (summary)
+
+| Compiler
+| Chapters <<sec-lexical,1>> and <<sec-syntax,2>> in full; the static semantics of
+<<sec-core,3>>; the observable memory behavior of <<sec-memory,4>>; the runtime
+symbols its own code generation references, per <<sec-stdlib,5>>
+| Diagnostic quality and consistency; the reference calling convention of
+<<sec-memory,4>>; target breadth of <<sec-platform,6>>
+
+| Runtime archive
+| Every symbol listed as required in <<sec-stdlib,5>>, with the stated behavior
+| The implementation notes of <<sec-stdlib,5>> (portability details)
+
+| Tools
+| Nothing
+| The `ore` interface and developer tools of <<sec-tooling,7>>
+|===
+
+[NOTE]
+====
+The split is deliberate. Package management, disassembly, and build orchestration
+are workflow, not language; freezing them now would ossify the toolchain before the
+language has stabilized. Conversely, the runtime contract *is* load-bearing: the
+compiler emits its symbols, so a runtime that omitted them would break every
+nontrivial program.
+====
+
+[[sec-terms]]
+=== Terms and definitions
+
+[cols="1,3"]
+|===
+| Term | Definition
+
+| module
+| one source file; the unit of declaration and of import resolution
+
+| binding
+| a named local or module-level value introduced by `let` or `mut`
+
+| place
+| an expression denoting storage: a binding, field, index, or dereference
+
+| function value
+| the two-word first-class function record of <<sec-fn-value-layout>>
+
+| environment (env)
+| the by-value capture record of a closure
+
+| instance
+| the concrete compilation of a generic declaration for one argument list
+
+| arena
+| the bulk allocation scope activated by a `region` block
+
+| trap
+| the unhandled, no-recovery runtime abort of <<sec-traps>>
+|===
+
+include::01-lexical.adoc[]
+
+include::02-syntax.adoc[]
+
+include::03-bootstrap-core.adoc[]
+
+include::04-types-memory.adoc[]
+
+include::05-stdlib.adoc[]
+
+include::06-platform.adoc[]
+
+include::07-tooling.adoc[]
+
+[appendix]
+== Open questions
+
+This draft leaves a handful of behaviors deliberately undecided. Each item below
+needs a ruling before the specification can be stabilized.
+
+* *Non-exhaustive `match` in value position.* What happens when a `match` used as a
+value completes without selecting an arm is not specified. The reference compiler
+currently does not reject it statically; a future revision will either mandate a
+compile-time exhaustiveness error or define a trap.
+* *Void `main`.* `main` may omit its return type, in which case the process exit
+status is unspecified in this draft. A future revision should pin this to a defined
+status (probably 0).
+* *String escape validation.* The defined escapes are the seven listed in
+<<sec-escapes>>. An escaped character outside that set is currently passed through
+verbatim (backslash plus the character). Whether that is an error, and whether a
+hex byte escape should exist, is open.
+* *Numeric digit separators.* `1_000_000` is not part of this draft. It may be added.
+* *Closure parameter mutability.* Closure parameters are always immutable bindings
+in this draft. Whether a future revision should permit `mut` parameters on closures
+is open; captured `mut` state is copied by value either way.
+* *Multi-payload variant patterns.* `match` patterns bind a variant's single payload;
+variants declared with several payload types cannot be matched directly. Either the
+pattern grammar grows or the enum guidance should steer declarations toward
+single-payload or unit variants.
+* *`@offsetOf`, `@bitSizeOf`, and enum introspection.* Deliberately deferred. The
+comptime builtin roster of <<sec-comptime>> is closed until there is a concrete need.
+* *Named region allocators.* The `region name: T { ... }` form is reserved grammar.
+It is currently rejected with a diagnostic; a future allocator interface may claim it.
+* *Visibility.* Every declaration is exported by default. Whether a visibility
+mechanism (`pub`, or module-private by default) should exist at all is undecided;
+the draft assumes no.
+* *Freestanding targets.* Whether the reference toolchain grows an EFI or other
+freestanding target, and what its target triple looks like, is undecided
+(<<sec-freestanding>>).
